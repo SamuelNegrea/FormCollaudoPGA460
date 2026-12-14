@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -1119,6 +1119,34 @@ namespace FormCollaudoPGA460
             ConnettiPortaSelezionata();
         }
 
+        // Legge dal PGA460 la configurazione attuale e la carica nell'area dati PC,
+        // cosi' "Trasmetti a PGA" non la sovrascrive con i valori di default.
+        private void LeggiConfigurazioneDaPga()
+        {
+            foreach (DataGridViewRow row in dgvRegisters.Rows)
+            {
+                byte addr = Convert.ToByte(row.Cells[0].Value.ToString(), 16);
+
+                // Salta EE_CNTRL e le soglie (0x5F-0x7E): le soglie stanno solo in RAM
+                // e dopo l'accensione non sono valide
+                if (addr == 0x40 || addr >= 0x5F)
+                    continue;
+
+                ReadRegister(addr);   // aggiorna virtualRegs
+            }
+
+            VirtualRegistersToGrid();
+
+            bool prevOffline = offlineMode;
+            offlineMode = true;
+            try { DecodeRegisters14To6E(); }
+            finally { offlineMode = prevOffline; }
+
+            UpdateFieldsGrid();
+            refreshGraph = true;
+            SafeDrawDump(lastEchoDump);
+        }
+
         private void ConnettiPortaSelezionata()
         {
             if (string.IsNullOrEmpty(cmbCom.Text))
@@ -1151,11 +1179,12 @@ namespace FormCollaudoPGA460
 
                 txtIndirizzo.Text = detectedAddress.ToString();
 
-                // NOTA: la connessione NON ricarica i dati di default e non
-                // trasmette/legge automaticamente i registri: l'area dati PC
-                // resta quella corrente (di default all'avvio, da file se
-                // caricata, o modificata dall'utente) finché non si usa
-                // esplicitamente "Trasmetti a PGA" o "Leggi da PGA".
+                // Carica nel PC la configurazione presente nel chip
+                LeggiConfigurazioneDaPga();
+
+                // NOTA: la connessione legge i registri di configurazione (non le
+                // soglie) e non trasmette nulla: per inviare le modifiche al chip
+                // usare "Trasmetti a PGA".
 
                 MessageBox.Show($"Connesso a {cmbCom.Text}");
             }
@@ -1888,6 +1917,12 @@ namespace FormCollaudoPGA460
                 {
                     byte addr = Convert.ToByte(row.Cells[0].Value.ToString(), 16);
                     byte value = virtualRegs[addr];
+
+                    // 0x40 is a control register. Its readback may report bit 7 as zero even
+                    // when the echo dump was enabled, so never disable DATADUMP_EN during the
+                    // general configuration transmission.
+                    if (addr == 0x40)
+                        value |= 0x80;
 
                     // I registri di soglia (0x5F..0x7E) non devono essere scritti singolarmente
                     // con CMD 10 per evitare di impostare THR_CRC_ERR = 1 sul PGA460.
@@ -2693,12 +2728,12 @@ namespace FormCollaudoPGA460
 
         private void DrawDump(byte[] samples)
         {
+
             Bitmap bmp = new Bitmap(pictureBoxDump.Width, pictureBoxDump.Height);
 
             using (Graphics g = Graphics.FromImage(bmp))
             {
                 g.Clear(Color.White);
-                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
                 int w = bmp.Width;
                 int h = bmp.Height;
@@ -2706,135 +2741,124 @@ namespace FormCollaudoPGA460
                 int left = 90;
                 int right = 20;
                 int top = 30;
-                int bottom = 48;
+                int bottom = 46;
 
                 Rectangle area = new Rectangle(left, top, w - left - right, h - top - bottom);
 
                 g.DrawRectangle(Pens.Black, area);
 
-                using (Font fontScale = new Font(Font.FontFamily, 7.5f, FontStyle.Regular))
-                using (Font fontLabel = new Font(Font.FontFamily, 7.5f, FontStyle.Bold))
-                using (Font fontLegend = new Font(Font.FontFamily, 8f, FontStyle.Bold))
-                using (Font fontTitle = new Font(Font.FontFamily, 7.5f, FontStyle.Regular))
+                //
+                // asse tempo (0 ... 8.192 ms)
+                //
+
+                float recordTimeMs = 4.096f * (fields.P1_REC + 1);
+
+                using (Font bold = new Font(Font, FontStyle.Bold))
                 {
-                    //
-                    // Etichette delle scale sull'asse X (in basso a sinistra)
-                    //
-                    g.DrawString("Tempo [ms]:", fontLabel, Brushes.Black, 4, area.Bottom + 5);
-                    g.DrawString("Distanza [cm]:", fontLabel, Brushes.DarkBlue, 4, area.Bottom + 22);
-
-                    //
-                    // Asse X: griglia, tick e valori di Tempo (ms) e Distanza (cm)
-                    //
-                    float recordTimeMs = 4.096f * (fields.P1_REC + 1);
-
-                    for (int i = 0; i <= 8; i++)
-                    {
-                        float x = area.Left + i * area.Width / 8f;
-
-                        // Linea di griglia verticale
-                        g.DrawLine(Pens.LightGray, x, area.Top, x, area.Bottom);
-
-                        // Tacchetta asse X
-                        g.DrawLine(Pens.Black, x, area.Bottom, x, area.Bottom + 3);
-
-                        // Scala 1: Tempo in millisecondi
-                        double timeMs = i * (recordTimeMs / 8.0);
-                        string timeStr = timeMs.ToString("0.##");
-                        SizeF timeSize = g.MeasureString(timeStr, fontScale);
-                        g.DrawString(timeStr, fontScale, Brushes.Black, x - timeSize.Width / 2f, area.Bottom + 5);
-
-                        // Scala 2: Distanza in centimetri (velocità del suono 343 m/s andata-ritorno = 17.15 cm/ms)
-                        double distanceCm = timeMs * 1000.0 * 0.01715;
-                        string distStr = distanceCm >= 100 ? distanceCm.ToString("0") : distanceCm.ToString("0.#");
-                        SizeF distSize = g.MeasureString(distStr, fontScale);
-                        g.DrawString(distStr, fontScale, Brushes.DarkBlue, x - distSize.Width / 2f, area.Bottom + 22);
-                    }
-
-                    //
-                    // Asse Y (0 ... 240)
-                    //
-                    for (int v = 0; v <= 240; v += 20)
-                    {
-                        float y = area.Bottom - v * area.Height / 240f;
-
-                        // Linea di griglia orizzontale
-                        g.DrawLine(Pens.Gainsboro, area.Left, y, area.Right, y);
-
-                        // Tacchetta asse Y
-                        g.DrawLine(Pens.Black, area.Left - 3, y, area.Left, y);
-
-                        // Valore numerico Y allineato a destra
-                        string vStr = v.ToString();
-                        SizeF vSize = g.MeasureString(vStr, fontScale);
-                        g.DrawString(vStr, fontScale, Brushes.Black, area.Left - vSize.Width - 4, y - vSize.Height / 2f);
-                    }
-
-                    g.DrawString("Valore ADC", fontTitle, Brushes.Black, 5, 10);
-
-                    //
-                    // Dump ADC (curva Echo Dump blu)
-                    //
-                    using (Pen p = new Pen(Color.Blue, 2))
-                    {
-                        for (int i = 1; i < samples.Length; i++)
-                        {
-                            float x1 = area.Left + (i - 1) * area.Width / (float)(samples.Length - 1);
-                            float x2 = area.Left + i * area.Width / (float)(samples.Length - 1);
-                            float y1 = area.Bottom - samples[i - 1] * area.Height / 240f;
-                            float y2 = area.Bottom - samples[i] * area.Height / 240f;
-
-                            g.DrawLine(p, x1, y1, x2, y2);
-                        }
-                    }
-
-                    if (refreshGraph || cachedThresholdPts == null || cachedGainPts == null)
-                    {
-                        cachedThresholdPts = BuildThresholdCurve(area);
-                        cachedGainPts = BuildTVGCurve(area);
-                        refreshGraph = false;
-                    }
-
-                    List<PointF> thrPts = cachedThresholdPts;
-
-                    using (Pen p = new Pen(Color.Red, 2))
-                    {
-                        for (int i = 1; i < thrPts.Count; i++)
-                        {
-                            g.DrawLine(p, thrPts[i - 1], thrPts[i]);
-                        }
-
-                        foreach (PointF pt in thrPts)
-                        {
-                            g.FillEllipse(Brushes.Red, pt.X - 3, pt.Y - 3, 6, 6);
-                        }
-                    }
-
-                    List<PointF> gainPts = cachedGainPts;
-
-                    using (Pen p = new Pen(Color.Green, 2))
-                    {
-                        for (int i = 1; i < gainPts.Count; i++)
-                        {
-                            g.DrawLine(p, gainPts[i - 1], gainPts[i]);
-                        }
-
-                        foreach (PointF pt in gainPts)
-                        {
-                            g.FillEllipse(Brushes.Green, pt.X - 3, pt.Y - 3, 6, 6);
-                        }
-                    }
-
-                    //
-                    // Legenda in alto
-                    //
-                    g.DrawString("Blu = Echo Dump", fontLegend, Brushes.Blue, area.Left + 20, 8);
-                    g.DrawString("Rosso = Trigger / Soglia", fontLegend, Brushes.Red, area.Left + 180, 8);
-                    g.DrawString("Verde = TVG Gain", fontLegend, Brushes.Green, area.Left + 390, 8);
+                    // titoli delle due righe, a sinistra del grafico
+                    g.DrawString("Tempo [ms]:", bold, Brushes.Black, 5, area.Bottom + 5);
+                    g.DrawString("Distanza [cm]:", bold, Brushes.DarkBlue, 5, area.Bottom + 22);
                 }
+
+                for (int i = 0; i <= 8; i++)
+                {
+                    float x = area.Left + i * area.Width / 8f;
+
+                    g.DrawLine(Pens.LightGray, x, area.Top, x, area.Bottom);
+
+                    double timeMs = i * (recordTimeMs / 8.0);
+                    double distanceCm = timeMs * 1000.0 * 0.01715;
+
+                    // valori centrati sotto la linea verticale
+                    string t = timeMs.ToString("0.##");
+                    string d = distanceCm.ToString("G3");
+
+                    g.DrawString(t, Font, Brushes.Black, x - g.MeasureString(t, Font).Width / 2, area.Bottom + 5);
+                    g.DrawString(d, Font, Brushes.DarkBlue, x - g.MeasureString(d, Font).Width / 2, area.Bottom + 22);
+                }
+
+                //
+                // asse Y
+                //
+                for (int v = 0; v <= 240; v += 20)
+                {
+                    float y = area.Bottom - v * area.Height / 240f;
+
+                    g.DrawLine(Pens.Gainsboro, area.Left, y, area.Right, y);
+
+                    g.DrawString(v.ToString(), Font, Brushes.Black, area.Left - 25, y - 8);
+                }
+
+                g.DrawString("Valore ADC", Font, Brushes.Black, 5, 10);
+
+                //
+                // dump ADC
+                //
+                using (Pen p = new Pen(Color.Blue, 2))
+                {
+                    for (int i = 1; i < samples.Length; i++)
+                    {
+                        float x1 = area.Left + (i - 1) * area.Width / (float)(samples.Length - 1);
+
+                        float x2 = area.Left + i * area.Width / (float)(samples.Length - 1);
+
+                        float y1 = area.Bottom - samples[i - 1] * area.Height / 240f;
+
+                        float y2 = area.Bottom - samples[i] * area.Height / 240f;
+
+                        g.DrawLine(p, x1, y1, x2, y2);
+                    }
+                }
+
+                if (refreshGraph || cachedThresholdPts == null || cachedGainPts == null)
+                {
+                    cachedThresholdPts = BuildThresholdCurve(area);
+                    cachedGainPts = BuildTVGCurve(area);
+
+                    refreshGraph = false;
+                }
+
+                List<PointF> thrPts = cachedThresholdPts;
+
+                using (Pen p = new Pen(Color.Red, 2))
+                {
+                    for (int i = 1; i < thrPts.Count; i++)
+                    {
+                        g.DrawLine(p, thrPts[i - 1], thrPts[i]);
+                    }
+
+                    foreach (PointF pt in thrPts)
+                    {
+                        g.FillEllipse(Brushes.Red, pt.X - 3, pt.Y - 3, 6, 6);
+                    }
+                }
+
+                List<PointF> gainPts = cachedGainPts;
+
+                using (Pen p = new Pen(Color.Green, 2))
+                {
+                    for (int i = 1; i < gainPts.Count; i++)
+                    {
+                        g.DrawLine(p, gainPts[i - 1], gainPts[i]);
+                    }
+
+                    foreach (PointF pt in gainPts)
+                    {
+                        g.FillEllipse(Brushes.Green, pt.X - 3, pt.Y - 3, 6, 6);
+                    }
+                }
+                //
+                // legenda
+                //
+                g.DrawString("Blu = Echo Dump", Font, Brushes.Blue, area.Left + 20, 8);
+
+                g.DrawString("Rosso = Trigger / Soglia", Font, Brushes.Red, area.Left + 180, 8);
+
+                g.DrawString("Verde = TVG Gain", Font, Brushes.Green, area.Left + 390, 8);
             }
 
             pictureBoxDump.Image = bmp;
+
         }
 
 
